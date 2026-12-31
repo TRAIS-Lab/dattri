@@ -16,6 +16,7 @@ import math
 from functools import partial
 
 import torch
+from torch.func import hessian
 
 from dattri.func.hessian import ihvp_arnoldi, ihvp_cg, ihvp_explicit, ihvp_lissa
 
@@ -83,7 +84,11 @@ class IFAttributorExplicit(BaseInnerProductAttributor):
         ckpt_idx: int,
         test_rep: torch.Tensor,
     ) -> torch.Tensor:
-        """Calculate the transformation on the test rep through ihvp_explicit.
+        """Calculate the transformation on the test rep with the explicit Hessian.
+
+        The Hessian is averaged over the batches of the cached training
+        dataloader, weighted by batch size, and inverted once. The result does
+        not depend on the batch size if the loss is averaged over the batch.
 
         Args:
             ckpt_idx (int): Index of model parameters. Used for ensembling.
@@ -97,20 +102,26 @@ class IFAttributorExplicit(BaseInnerProductAttributor):
         Raises:
             TypeError: If train/test data is not tuple, list, or dict.
         """
-        from dattri.func.hessian import ihvp_explicit
-
-        vector_product = 0
         model_params, _ = self.task.get_param(ckpt_idx, layer_name=self.layer_name)
+        loss_func = self.task.get_loss_func(
+            layer_name=self.layer_name,
+            ckpt_idx=ckpt_idx,
+        )
+
+        hessian_sum = 0
+        num_samples = 0
         for full_data_ in self.full_train_dataloader:
             # move to device
             if isinstance(full_data_, (tuple, list)):
                 full_data = tuple(
                     data.to(self.device) for data in full_data_
                 )
+                batch_size = full_data[0].shape[0]
             elif isinstance(full_data_, dict):
                 full_data = {
                     k: v.to(self.device) for k, v in full_data_.items()
                 }
+                batch_size = next(iter(full_data.values())).shape[0]
             else:
                 msg = (
                     "We currently only support the train/test data to be "
@@ -118,18 +129,15 @@ class IFAttributorExplicit(BaseInnerProductAttributor):
                 )
                 raise TypeError(msg)
 
-            self.ihvp_func = ihvp_explicit(
-                partial(
-                    self.task.get_loss_func(
-                        layer_name=self.layer_name,
-                        ckpt_idx=ckpt_idx,
-                    ),
-                    **{self.task.loss_func_data_key: full_data},
-                ),
-                **self.transformation_kwargs,
-            )
-            vector_product += self.ihvp_func((model_params,), test_rep).detach()
-        return vector_product
+            batch_hessian = hessian(
+                partial(loss_func, **{self.task.loss_func_data_key: full_data}),
+            )(model_params)
+            hessian_sum += batch_hessian.detach() * batch_size
+            num_samples += batch_size
+
+        full_hessian = hessian_sum / num_samples
+        full_hessian.diagonal().add_(self.transformation_kwargs["regularization"])
+        return torch.linalg.solve(full_hessian, test_rep.T).T.detach()
 
     def _compute_denom(
         self,

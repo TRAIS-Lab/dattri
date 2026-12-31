@@ -464,3 +464,33 @@ class TestInfluenceFunction:
         threshold = 0.98
         corr = average_pairwise_correlation(gt_test_rep, transformed_test_rep)
         assert corr > threshold
+
+    def test_explicit_independent_of_cache_batch_size(self):
+        """Explicit IF scores should not depend on the cache loader's batch size."""
+        torch.manual_seed(0)
+        model = torch.nn.Linear(5, 3)
+        train_dataset = TensorDataset(torch.randn(20, 5), torch.randint(0, 3, (20,)))
+        test_loader = DataLoader(
+            TensorDataset(torch.randn(4, 5), torch.randint(0, 3, (4,))),
+            batch_size=4,
+        )
+
+        def f(params, data_target_pair):
+            x, y = data_target_pair
+            yhat = torch.func.functional_call(model, params, x.view(-1, 5))
+            return nn.CrossEntropyLoss()(yhat, y.view(-1))
+
+        task = AttributionTask(
+            loss_func=f,
+            model=model,
+            checkpoints=model.state_dict(),
+        )
+
+        scores = []
+        # 8 does not divide 20, so the last batch is smaller
+        for batch_size in (20, 8):
+            train_loader = DataLoader(train_dataset, batch_size=batch_size)
+            attributor = IFAttributorExplicit(task=task, regularization=1e-2)
+            attributor.cache(train_loader)
+            scores.append(attributor.attribute(train_loader, test_loader))
+        assert torch.allclose(scores[0], scores[1], rtol=1e-4, atol=1e-5)
